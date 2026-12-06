@@ -1427,6 +1427,22 @@
         }
     }
 
+    function atlas_element_path(element) {
+        const path = [];
+        for (let node = element; node && typeof node === 'object'; node = node.parent) {
+            const siblings = node.parent?.children || Outliner.root;
+            const namesakes = siblings.filter(sibling => sibling.name === node.name);
+            path.unshift(node.name + (namesakes.length > 1 ? ' #' + (namesakes.indexOf(node) + 1) : ''));
+        }
+        return path.join(' / ');
+    }
+
+    function atlas_uv_location(element, key, texture) {
+        const directions = {north: 'Nord', east: 'Est', south: 'Sud', west: 'Ouest', up: 'Haut', down: 'Bas'};
+        const face = interface_language === 'fr' && element instanceof Cube ? directions[key] ?? key : key;
+        return texture.name + ' · ' + atlas_element_path(element) + ' · ' + face;
+    }
+
     function plan_model_uvs(unique_faces = false, variant_source = null, opacity_textures = null) {
         const sources = new Map();
         const skipped = new Map();
@@ -1437,7 +1453,7 @@
         for (const element of Outliner.elements) {
             if (!(element instanceof Cube || element instanceof Mesh)) continue;
             if (element instanceof Cube && element.box_uv && unique_faces) {
-                skip(translate('box_uv_layouts_preserved'));
+                skip(translate('box_uv_layouts_preserved') + ' — ' + atlas_element_path(element));
                 continue;
             }
             for (const [key, face] of Object.entries(element.faces)) {
@@ -1447,19 +1463,19 @@
                 if (opacity_textures && !opacity_textures.has(texture)) continue;
                 const source_error = atlas_source_error(texture);
                 if (source_error) {
-                    skip(translate(source_error));
+                    skip(translate(source_error) + ' — ' + atlas_uv_location(element, key, texture));
                     continue;
                 }
                 const frame_count = variant_source?.frame_count || texture.frameCount || 1;
                 const frame_height = variant_source?.frame_height ?? texture.height / frame_count;
                 const frame_width = variant_source?.width ?? texture.width;
                 if (unique_faces && frame_count > 1) {
-                    skip(translate('animated_textures_preserved_when_separating_uvs'));
+                    skip(translate('animated_textures_preserved_when_separating_uvs') + ' — ' + atlas_uv_location(element, key, texture));
                     continue;
                 }
                 const points = element instanceof Cube ? [[face.uv[0], face.uv[1]], [face.uv[2], face.uv[3]]] : Object.values(face.uv);
                 if (!points.length || points.some(point => !Array.isArray(point) || point.length !== 2 || point.some(value => !Number.isFinite(value)))) {
-                    skip(translate('invalid_uv_coordinates'));
+                    skip(translate('invalid_uv_coordinates') + ' — ' + atlas_uv_location(element, key, texture));
                     continue;
                 }
                 const scale = [frame_width / texture.getUVWidth(), frame_height / texture.getUVHeight()];
@@ -1467,7 +1483,8 @@
                 const min = [0, 1].map(axis => snap_pixel(Math.min(...points.map(point => point[axis] * scale[axis]))));
                 const max = [0, 1].map(axis => snap_pixel(Math.max(...points.map(point => point[axis] * scale[axis]))));
                 if (min.some(value => !Number.isFinite(value) || value < 0) || max[0] > frame_width || max[1] > frame_height) {
-                    skip(translate('uvs_outside_the_texture_preserved'));
+                    skip(translate('uvs_outside_the_texture_preserved') + ' — ' + atlas_uv_location(element, key, texture) +
+                        ' (' + points.map(point => point.join(', ')).join(' → ') + ')');
                     continue;
                 }
                 let source = sources.get(texture);
@@ -1858,13 +1875,15 @@
             const candidates = [];
             for (const [texture, entries] of grouped) {
                 let references = 0;
-                let unsupported = false;
+                const unsupported = new Set();
                 for (const element of Outliner.elements) {
                     if (element instanceof Cube || element instanceof Mesh) references += Object.values(element.faces).filter(face => face.texture !== null && face.getTexture() === texture).length;
-                    else if (element.texture === texture.uuid) unsupported = true;
+                    else if (element.texture === texture.uuid) unsupported.add(atlas_element_path(element));
                 }
-                if (unsupported || references !== entries.length || entries.some(entry => entry.unsupported_box)) {
-                    skipped.push(texture.name + translate('some_uvs_or_element_types_require_the_original_layout'));
+                entries.filter(entry => entry.unsupported_box).forEach(entry => unsupported.add(atlas_element_path(entry.element)));
+                if (unsupported.size || references !== entries.length) {
+                    skipped.push(texture.name + translate('some_uvs_or_element_types_require_the_original_layout') +
+                        (unsupported.size ? ' — ' + [...unsupported].join(', ') : ''));
                     continue;
                 }
                 candidates.push({
