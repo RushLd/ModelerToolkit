@@ -63,6 +63,8 @@
         "dynamic_shadow": "Ombre dynamique",
         "project_the_animated_model_onto_an_invisible_wall_or_floor_using": "Projeter l’ombre du modèle animé sur un mur ou un sol invisible à l’aide d’une carte d’ombres.",
         "shadow_preview_models": "Ombres des modèles d’aperçu",
+        "shadow_on_preview_models": "Projeter sur les autres modèles",
+        "shadow_on_preview_models_description": "Les modèles d'aperçu 3D visibles reçoivent l'ombre du modèle actif.",
         "shadow_preview_models_description": "Les modèles d’aperçu visibles dans la scène projettent aussi une ombre.",
         "shadow_color_tool_settings": "Couleur de l’ombre",
         "open_the_color_picker_and_all_modeler_toolkit_settings": "Choisir la couleur de l’ombre dans les paramètres de rendu.",
@@ -318,6 +320,8 @@
         "dynamic_shadow": "Dynamic shadow",
         "project_the_animated_model_onto_an_invisible_wall_or_floor_using": "Project the animated model's shadow onto an invisible wall or floor using a shadow map.",
         "shadow_preview_models": "Preview model shadows",
+        "shadow_on_preview_models": "Cast onto other models",
+        "shadow_on_preview_models_description": "Visible 3D preview models receive shadows from the active model.",
         "shadow_preview_models_description": "Visible preview models in the scene also cast shadows.",
         "shadow_color_tool_settings": "Shadow color",
         "open_the_color_picker_and_all_modeler_toolkit_settings": "Choose the shadow color in the rendering settings.",
@@ -540,6 +544,7 @@
             ambient_intensity: {name: translate('ambient_intensity'), type: 'number', value: 30, min: 0, max: 200, step: 5, description: translate('ambient_description')},
             shadow_enabled: {name: translate('dynamic_shadow'), type: 'toggle', value: true, description: translate('project_the_animated_model_onto_an_invisible_wall_or_floor_using')},
             shadow_preview_models: {name: translate('shadow_preview_models'), type: 'toggle', value: false, description: translate('shadow_preview_models_description')},
+            shadow_on_preview_models: {name: translate('shadow_on_preview_models'), type: 'toggle', value: false, description: translate('shadow_on_preview_models_description')},
             color: {name: translate('shadow_color_tool_settings'), type: 'click', value: '#424242', icon: 'palette', description: translate('open_the_color_picker_and_all_modeler_toolkit_settings'), click: () => open_settings('render')},
             opacity: {name: translate('shadow_opacity'), type: 'number', value: 35, min: 0, max: 100, step: 1, description: translate('partial_opacity_needs_an_opaque_gif_background_or_apng_to_retain')},
             softness: {name: translate('shadow_softness'), type: 'number', value: 0, min: 0, max: 12, step: 0.25, description: translate('shadow_map_filter_radius_zero_produces_a_sharp_shadow')},
@@ -594,7 +599,12 @@
     const installed_floor_fields = new Map();
     const previous_shadow_fields = new Map();
     const installed_shadow_fields = new Map();
-    const shadow_capture_fields = {color: 'modeler_toolkit_shadow_color', opacity: 'modeler_toolkit_shadow_opacity', shadow_preview_models: 'modeler_toolkit_shadow_preview_models'};
+    const shadow_capture_fields = {
+        color: 'modeler_toolkit_shadow_color',
+        opacity: 'modeler_toolkit_shadow_opacity',
+        shadow_preview_models: 'modeler_toolkit_shadow_preview_models',
+        shadow_on_preview_models: 'modeler_toolkit_shadow_on_preview_models'
+    };
     const floor_keys = Object.keys(setting_definitions).filter(key => key.startsWith('floor_'));
     const lighting_keys = ['lighting_enabled', 'light_azimuth', 'light_elevation', 'light_tone', 'light_color', 'light_intensity', 'ambient_intensity'];
     const capture_default_fields = {
@@ -3627,7 +3637,7 @@
         return bounds;
     }
 
-    function get_preview_shadow_meshes(render_scene) {
+    function get_preview_model_meshes(render_scene) {
         const meshes = [];
         if (typeof PreviewModel !== 'function') return meshes;
         PreviewModel.getActiveModels().forEach(model => {
@@ -3751,7 +3761,7 @@
     }
 
     function create_session(options, project = Project) {
-        const session = {options, project, depth_materials: new Map(), lighting_materials: new Map(), frame: null, observer: null, disposed: false, anchor: null};
+        const session = {options, project, depth_materials: new Map(), lighting_materials: new Map(), receiver_materials: new Map(), frame: null, observer: null, disposed: false, anchor: null};
         if (options.lighting_enabled) {
             session.lighting_uniforms = {
                 modeler_light_direction: {value: new THREE.Vector3()},
@@ -3773,6 +3783,17 @@
             session.light.shadow.mapSize.set(Number(options.resolution), Number(options.resolution));
             session.light.shadow.radius = options.softness;
             session.light.shadow.bias = -0.0001;
+            if (options.shadow_on_preview_models) {
+                session.receiver_uniforms = {
+                    modeler_shadow_map: {value: null},
+                    modeler_shadow_matrix: {value: session.light.shadow.matrix},
+                    modeler_shadow_size: {value: session.light.shadow.mapSize},
+                    modeler_shadow_color: {value: session.receiver.material.color},
+                    modeler_shadow_opacity: {value: session.receiver.material.opacity},
+                    modeler_shadow_radius: {value: options.softness},
+                    modeler_shadow_bias: {value: session.light.shadow.bias}
+                };
+            }
         }
         return session;
     }
@@ -3794,12 +3815,56 @@
         session.lighting_uniforms.modeler_light_direction.value.copy(session.lighting_direction).transformDirection(camera.matrixWorldInverse);
     }
 
-    function get_lighting_material(session, source) {
+    function shade_receiver(shader, uniforms) {
+        Object.assign(shader.uniforms, uniforms);
+        shader.vertexShader = 'uniform mat4 modeler_shadow_matrix;\nvarying vec4 modeler_shadow_coord;\n' +
+            shader.vertexShader.replace(/void\s+main\s*\([^)]*\)\s*\{/, match => match +
+                '\nmodeler_shadow_coord = modeler_shadow_matrix * modelMatrix * vec4(position, 1.0);\n');
+        const packing = shader.fragmentShader.includes('#include <packing>') ? '' : '#include <packing>\n';
+        shader.fragmentShader = packing + `
+varying vec4 modeler_shadow_coord;
+uniform sampler2D modeler_shadow_map;
+uniform vec2 modeler_shadow_size;
+uniform vec3 modeler_shadow_color;
+uniform float modeler_shadow_opacity;
+uniform float modeler_shadow_radius;
+uniform float modeler_shadow_bias;
+
+float modeler_shadow_sample(vec2 uv, float depth) {
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return 0.0;
+    return 1.0 - step(depth, unpackRGBAToDepth(texture2D(modeler_shadow_map, uv)));
+}
+
+float modeler_shadow_coverage() {
+    vec3 point = modeler_shadow_coord.xyz / modeler_shadow_coord.w;
+    if (any(lessThan(point, vec3(0.0))) || any(greaterThan(point, vec3(1.0)))) return 0.0;
+    float depth = point.z + modeler_shadow_bias;
+    if (modeler_shadow_radius <= 0.0) return modeler_shadow_sample(point.xy, depth);
+    vec2 spread = modeler_shadow_radius / modeler_shadow_size;
+    float coverage = 0.0;
+    for (int x = -1; x <= 1; x++) {
+        for (int y = -1; y <= 1; y++) {
+            coverage += modeler_shadow_sample(point.xy + vec2(float(x), float(y)) * spread, depth);
+        }
+    }
+    return coverage / 9.0;
+}
+` + shader.fragmentShader;
+        const shade = '\ngl_FragColor.rgb = mix(gl_FragColor.rgb, modeler_shadow_color, modeler_shadow_opacity * modeler_shadow_coverage());\n';
+        const end = shader.fragmentShader.lastIndexOf('}');
+        const premultiply = '#include <premultiplied_alpha_fragment>';
+        shader.fragmentShader = shader.fragmentShader.includes(premultiply)
+            ? shader.fragmentShader.replace(premultiply, shade + premultiply)
+            : shader.fragmentShader.slice(0, end) + shade + shader.fragmentShader.slice(end);
+    }
+
+    function get_render_material(session, source, receives_shadow = false) {
         if (source.uniforms?.EMISSIVE?.value || source.isRawShaderMaterial) return source;
-        let entry = session.lighting_materials.get(source);
+        const materials = receives_shadow ? session.receiver_materials : session.lighting_materials;
+        let entry = materials.get(source);
         if (entry && entry.version !== source.version) {
             entry.material.dispose();
-            session.lighting_materials.delete(source);
+            materials.delete(source);
             entry = null;
         }
         if (!entry) {
@@ -3807,6 +3872,7 @@
             if (source.uniforms) material.uniforms = Object.fromEntries(Object.entries(source.uniforms).map(([key, uniform]) => [key, {...uniform}]));
             material.onBeforeCompile = function(shader, renderer) {
                 source.onBeforeCompile.call(this, shader, renderer);
+                if (receives_shadow) return shade_receiver(shader, session.receiver_uniforms);
                 Object.assign(shader.uniforms, session.lighting_uniforms);
                 shader.vertexShader = 'varying vec3 modeler_light_normal;\n' + shader.vertexShader.replace(/void\s+main\s*\([^)]*\)\s*\{/, match => match + '\nmodeler_light_normal = normalMatrix * normal;\n');
                 const declarations = 'varying vec3 modeler_light_normal;\nuniform vec3 modeler_light_direction;\nuniform vec3 modeler_light_color;\nuniform float modeler_light_intensity;\nuniform float modeler_ambient_intensity;\n';
@@ -3814,17 +3880,17 @@
                 const end = shader.fragmentShader.lastIndexOf('}');
                 shader.fragmentShader = declarations + shader.fragmentShader.slice(0, end) + lighting + shader.fragmentShader.slice(end);
             };
-            material.customProgramCacheKey = () => 'modeler_toolkit_lighting_1_' + source.customProgramCacheKey();
+            material.customProgramCacheKey = () => (receives_shadow ? 'modeler_toolkit_receiver_' : 'modeler_toolkit_lighting_1_') + source.customProgramCacheKey();
             entry = {material, version: source.version};
-            session.lighting_materials.set(source, entry);
+            materials.set(source, entry);
         }
         const material = entry.material;
         if (source.uniforms) {
             Object.entries(source.uniforms).forEach(([key, uniform]) => {
                 material.uniforms[key] = {...uniform};
             });
-            if (material.uniforms.SHADE) material.uniforms.SHADE.value = false;
-            if (material.uniforms.LIGHTCOLOR) material.uniforms.LIGHTCOLOR.value = new THREE.Color(0xffffff);
+            if (!receives_shadow && material.uniforms.SHADE) material.uniforms.SHADE.value = false;
+            if (!receives_shadow && material.uniforms.LIGHTCOLOR) material.uniforms.LIGHTCOLOR.value = new THREE.Color(0xffffff);
         }
         material.opacity = source.opacity;
         material.visible = source.visible;
@@ -3836,7 +3902,7 @@
         return material;
     }
 
-    function position_shadow(session, camera, bounds, caster_bounds) {
+    function position_shadow(session, camera, bounds, caster_bounds, model_receivers) {
         if (!session.anchor) session.anchor = bounds.clone();
         const center = session.anchor.getCenter(new THREE.Vector3());
         const radius = Math.max(session.anchor.getSize(new THREE.Vector3()).length() / 2, 0.5);
@@ -3846,10 +3912,11 @@
         if (right.lengthSq() < 0.0001) right.set(1, 0, 0);
         right.normalize();
         const up = new THREE.Vector3().crossVectors(normal, right).normalize();
+        const projection_bounds = !session.floor && model_receivers ? session.anchor.clone().union(model_receivers) : session.anchor;
         let back = Infinity;
-        for (const x of [session.anchor.min.x, session.anchor.max.x]) {
-            for (const y of [session.anchor.min.y, session.anchor.max.y]) {
-                for (const z of [session.anchor.min.z, session.anchor.max.z]) {
+        for (const x of [projection_bounds.min.x, projection_bounds.max.x]) {
+            for (const y of [projection_bounds.min.y, projection_bounds.max.y]) {
+                for (const z of [projection_bounds.min.z, projection_bounds.max.z]) {
                     back = Math.min(back, new THREE.Vector3(x, y, z).sub(center).dot(normal));
                 }
             }
@@ -3898,6 +3965,16 @@
                 }
             }
             receiver_depth = Math.max(receiver_depth, coverage.min.z - nearest_receiver + padding);
+        }
+        if (model_receivers && !model_receivers.isEmpty()) {
+            const nearest = new THREE.Vector3(
+                direction.x < 0 ? model_receivers.max.x : model_receivers.min.x,
+                direction.y < 0 ? model_receivers.max.y : model_receivers.min.y,
+                direction.z < 0 ? model_receivers.max.z : model_receivers.min.z
+            ).sub(center).dot(direction);
+            receiver_depth = Math.max(receiver_depth, coverage.min.z - nearest + padding);
+            const plane_depth = session.receiver.position.clone().sub(center).dot(direction);
+            receiver_depth = Math.max(receiver_depth, coverage.min.z - plane_depth + radius + padding);
         }
         session.light.position.copy(center).addScaledVector(direction, distance);
         session.light.target.position.copy(center);
@@ -3965,16 +4042,19 @@
         if (session.disposed || Project !== session.project) return render();
         const elements = get_render_elements(session.project);
         const model_meshes = elements.map(element => element.mesh);
-        const preview_meshes = session.light && session.options.shadow_preview_models ? get_preview_shadow_meshes(render_scene) : [];
+        const preview_meshes = session.light && (session.options.shadow_preview_models || session.receiver_uniforms)
+            ? get_preview_model_meshes(render_scene) : [];
+        const preview_bounds = preview_meshes.length ? get_bounds(preview_meshes) : null;
         const model_bounds = get_bounds(model_meshes);
-        const caster_bounds = preview_meshes.length ? model_bounds.clone().union(get_bounds(preview_meshes)) : model_bounds;
+        const caster_bounds = session.options.shadow_preview_models && preview_bounds ? model_bounds.clone().union(preview_bounds) : model_bounds;
         if (caster_bounds.isEmpty()) return render();
         const bounds = model_bounds.isEmpty() ? caster_bounds : model_bounds;
         const cast_snapshots = new Map();
         const uv_snapshots = new Map();
         const shadow_state = {enabled: renderer.shadowMap.enabled, type: renderer.shadowMap.type, autoUpdate: renderer.shadowMap.autoUpdate, needsUpdate: renderer.shadowMap.needsUpdate};
         const original_buffer_render = renderer.renderBufferDirect;
-        const casters = new Set([...model_meshes, ...preview_meshes]);
+        const casters = new Set(session.options.shadow_preview_models ? [...model_meshes, ...preview_meshes] : model_meshes);
+        const receivers = new Set(session.receiver_uniforms ? preview_meshes : []);
         const lit_meshes = new Set(model_meshes);
         let buffer_wrapper;
         try {
@@ -3987,7 +4067,7 @@
             }
             if (session.light) {
                 const receiver_bounds = session.floor || session.options.surface === 'floor' ? bounds : caster_bounds;
-                position_shadow(session, camera, receiver_bounds, caster_bounds);
+                position_shadow(session, camera, receiver_bounds, caster_bounds, receivers.size ? preview_bounds : null);
                 render_scene.traverse(node => {
                     if (node.isMesh || node.isLight) {
                         cast_snapshots.set(node, node.castShadow);
@@ -4002,8 +4082,13 @@
                     if (render_camera === session.light?.shadow.camera && casters.has(object)) {
                         const source = Array.isArray(object.material) ? object.material[group?.materialIndex || 0] : object.material;
                         if (source) material = get_depth_material(session, source);
-                    } else if (render_camera === camera && session.lighting_uniforms && lit_meshes.has(object)) {
-                        material = get_lighting_material(session, material);
+                    } else if (render_camera === camera) {
+                        if (receivers.has(object) && session.light.shadow.map) {
+                            session.receiver_uniforms.modeler_shadow_map.value = session.light.shadow.map.texture;
+                            material = get_render_material(session, material, true);
+                        } else if (session.lighting_uniforms && lit_meshes.has(object)) {
+                            material = get_render_material(session, material);
+                        }
                     }
                     return original_buffer_render.call(this, render_camera, scene_argument, geometry, material, object, group);
                 };
@@ -4070,6 +4155,8 @@
         session.depth_materials.clear();
         session.lighting_materials.forEach(entry => entry.material.dispose());
         session.lighting_materials.clear();
+        session.receiver_materials.forEach(entry => entry.material.dispose());
+        session.receiver_materials.clear();
         if (active_session === session) active_session = null;
         restore_capture_animation(session);
         if (session.preview_request) {
@@ -4876,7 +4963,7 @@
         about: translate('uv_tools_outlines_layer_controls_dynamic_shadows'),
         icon: 'handyman',
         variant: 'both',
-        version: '3.13.0',
+        version: '3.14.0',
         min_version: '5.2.0',
         repository: 'https://github.com/RushLd/ModelerToolkit',
         bug_tracker: 'https://github.com/RushLd/ModelerToolkit/issues',
